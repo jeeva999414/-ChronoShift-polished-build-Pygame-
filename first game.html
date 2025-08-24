@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Royal Tic-Tac-Toe</title>
+    <style>
+        body {
+            background: linear-gradient(to right, #1a1a2e, #16213e);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: 'Poppins', sans-serif;
+            color: gold;
+        }
+        h1 {
+            font-size: 2.5rem;
+            text-shadow: 2px 2px 10px gold;
+        }
+        .board {
+            display: grid;
+            grid-template-columns: repeat(3, 100px);
+            grid-gap: 10px;
+            margin: 20px auto;
+            background: gold;
+            padding: 10px;
+            border-radius: 10px;
+        }
+        .cell {
+            width: 100px;
+            height: 100px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-size: 2rem;
+            background: #0f3460;
+            color: white;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: background 0.3s ease;
+        }
+        .cell:hover {
+            background: #533483;
+        }
+        .winner {
+            font-size: 1.5rem;
+            margin-top: 10px;
+            opacity: 0;
+            transition: opacity 0.5s ease-in-out;
+        }
+        .winner.burst {
+            opacity: 1;
+            animation: burstEffect 1.5s ease-in-out forwards;
+        }
+        @keyframes burstEffect {
+            0% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.5); opacity: 0.8; }
+            100% { transform: scale(2); opacity: 0; }
+        }
+        .reset {
+            background: gold;
+            color: #1a1a2e;
+            padding: 10px 20px;
+            font-size: 1rem;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: 0.3s;
+        }
+        .reset:hover {
+            background: white;
+            color: #1a1a2e;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="game-container">
+        <h1>Royal Tic-Tac-Toe</h1>
+        <div class="board" id="board">
+            <div class="cell" data-index="0"></div>
+            <div class="cell" data-index="1"></div>
+            <div class="cell" data-index="2"></div>
+            <div class="cell" data-index="3"></div>
+            <div class="cell" data-index="4"></div>
+            <div class="cell" data-index="5"></div>
+            <div class="cell" data-index="6"></div>
+            <div class="cell" data-index="7"></div>
+            <div class="cell" data-index="8"></div>
+        </div>
+        <p class="winner" id="winner"></p>
+        <button class="reset" onclick="resetGame()">Restart</button>
+        <audio id="win-sound" src="https://www.fesliyanstudios.com/play-mp3/4386"></audio>
+    </div>
+
+    <script>
+        let currentPlayer = 'X';
+        let boardState = ["", "", "", "", "", "", "", "", ""];
+        const cells = document.querySelectorAll('.cell');
+        const winnerText = document.getElementById('winner');
+        const winSound = document.getElementById('win-sound');
+
+        cells.forEach(cell => {
+            cell.addEventListener('click', () => {
+                const index = cell.getAttribute('data-index');
+                if (boardState[index] === "" && !checkWinner()) {
+                    boardState[index] = currentPlayer;
+                    cell.innerText = currentPlayer;
+                    if (checkWinner()) {
+                        winnerText.innerText = currentPlayer + ' Wins!';
+                        winnerText.classList.add('burst');
+                        winSound.play();
+                        setTimeout(() => { winSound.pause(); winSound.currentTime = 0; }, 1000);
+                        return;
+                    }
+                    currentPlayer = currentPlayer === 'X' ? 'O' : 'X';
+                }
+            });
+        });
+
+        function checkWinner() {
+            const winPatterns = [
+                [0, 1, 2], [3, 4, 5], [6, 7, 8],
+                [0, 3, 6], [1, 4, 7], [2, 5, 8],
+                [0, 4, 8], [2, 4, 6]
+            ];
+            return winPatterns.some(pattern => {
+                const [a, b, c] = pattern;
+                return boardState[a] && boardState[a] === boardState[b] && boardState[a] === boardState[c];
+            });
+        }
+
+        function resetGame() {
+            boardState = ["", "", "", "", "", "", "", "", ""];
+            cells.forEach(cell => cell.innerText = "");
+            winnerText.innerText = "";
+            winnerText.classList.remove('burst');
+            currentPlayer = 'X';
+        }
+    </script>
+</body>
+</html>
