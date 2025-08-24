@@ -1,0 +1,575 @@
+import pygame
+import random
+import math
+from pygame.locals import *
+
+# -----------------------------------------
+# ChronoShift — polished build (Pygame)
+# -----------------------------------------
+# Fixes & upgrades vs your version:
+#  - Reliable input handling (no "stuck moving right" when keys overlap)
+#  - Proper AABB collision resolution (separate X then Y) to avoid side-jitter
+#  - Button.draw indentation bug fixed
+#  - Keys tracked via collected flag (Doors count correctly)
+#  - Level reset hygiene (energy/stars reset each level)
+#  - Safer HUD drawing; minor visual polish
+#  - Code organized for extensibility
+#
+# Run:
+#   pip install pygame
+#   python ChronoShift_best.py
+
+pygame.init()
+pygame.font.init()
+
+# Screen
+SCREEN_WIDTH, SCREEN_HEIGHT = 1280, 800
+screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+pygame.display.set_caption("ChronoShift - Time Manipulation Puzzle Platformer")
+
+# Colors
+BLACK=(0,0,0); WHITE=(255,255,255); BLUE=(30,144,255); LIGHT_BLUE=(173,216,230)
+RED=(255,50,50); GREEN=(50,205,50); YELLOW=(255,255,0); PURPLE=(147,112,219)
+GRAY=(100,100,100); DARK_BLUE=(25,25,112); GOLD=(255,215,0)
+
+# Fonts (fallback-safe)
+try:
+    title_font = pygame.font.SysFont('Arial', 64, bold=True)
+    header_font = pygame.font.SysFont('Arial', 42, bold=True)
+    normal_font = pygame.font.SysFont('Arial', 28)
+    small_font  = pygame.font.SysFont('Arial', 20)
+except Exception:
+    title_font = pygame.font.Font(None, 64)
+    header_font = pygame.font.Font(None, 42)
+    normal_font = pygame.font.Font(None, 28)
+    small_font  = pygame.font.Font(None, 20)
+
+# Game constants (frame-based for simplicity)
+FPS = 60
+GRAVITY = 0.5
+PLAYER_SPEED = 5
+JUMP_STRENGTH = 12
+MAX_RECORD_TIME = 10  # seconds
+
+# Knowledge questions
+KNOWLEDGE_QUESTIONS = [
+    {"question": "What is the capital of France?", "options": ["London","Paris","Berlin","Madrid"], "answer": 1},
+    {"question": "Which planet is known as the Red Planet?", "options": ["Venus","Mars","Jupiter","Saturn"], "answer": 1},
+    {"question": "What is the largest ocean on Earth?", "options": ["Atlantic","Indian","Arctic","Pacific"], "answer": 3},
+    {"question": "Who painted the Mona Lisa?", "options": ["Van Gogh","Picasso","Da Vinci","Michelangelo"], "answer": 2},
+    {"question": "What is the chemical symbol for gold?", "options": ["Go","Gd","Au","Ag"], "answer": 2},
+]
+
+# Utility
+
+def rects_overlap(a, b):
+    ax, ay, aw, ah = a; bx, by, bw, bh = b
+    return (ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by)
+
+# Particles --------------------------------------------------
+class ParticleSystem:
+    def __init__(self):
+        self.particles = []
+    def add(self, x, y, color, count=10, speed=2, size=3, life=30):
+        for _ in range(count):
+            ang = random.uniform(0, math.tau)
+            vel = [math.cos(ang)*random.uniform(0.5, speed), math.sin(ang)*random.uniform(0.5, speed)]
+            self.particles.append({ 'pos':[x,y], 'vel':vel, 'color':color, 'size':random.randint(1,size), 'life':random.randint(10,life) })
+    def update(self):
+        for p in self.particles[:]:
+            p['pos'][0]+=p['vel'][0]; p['pos'][1]+=p['vel'][1]
+            p['life']-=1; p['size']=max(0, p['size']-0.05)
+            if p['life']<=0: self.particles.remove(p)
+    def draw(self, surf):
+        for p in self.particles:
+            alpha = min(255, max(0, p['life']*8))
+            color = (*p['color'], alpha) if len(p['color'])==3 else p['color']
+            s = pygame.Surface((int(p['size']*2)+2, int(p['size']*2)+2), pygame.SRCALPHA)
+            pygame.draw.circle(s, color, (int(p['size']), int(p['size'])), int(p['size']))
+            surf.blit(s, (p['pos'][0]-p['size'], p['pos'][1]-p['size']))
+
+# Time Events ------------------------------------------------
+class TimeEvent:
+    def __init__(self, frame, position, velocity, action):
+        self.frame=frame; self.position=position; self.velocity=velocity; self.action=action
+
+# Objects ----------------------------------------------------
+class Platform:
+    def __init__(self, x,y,w,h,color=GRAY): self.x=x; self.y=y; self.width=w; self.height=h; self.color=color
+    def rect(self): return (self.x, self.y, self.width, self.height)
+    def draw(self, surf):
+        pygame.draw.rect(surf, self.color, self.rect(), border_radius=5)
+        hi = tuple(min(255, c+30) for c in self.color); sh = tuple(max(0, c-30) for c in self.color)
+        pygame.draw.line(surf, hi, (self.x, self.y), (self.x+self.width, self.y), 2)
+        pygame.draw.line(surf, hi, (self.x, self.y), (self.x, self.y+self.height), 2)
+        pygame.draw.line(surf, sh, (self.x, self.y+self.height), (self.x+self.width, self.y+self.height), 2)
+        pygame.draw.line(surf, sh, (self.x+self.width, self.y), (self.x+self.width, self.y+self.height), 2)
+
+class Button:
+    def __init__(self, x,y,w=50,h=20): self.x=x; self.y=y; self.width=w; self.height=h; self.pressed=False
+    def rect(self): return (self.x, self.y, self.width, self.height)
+    def draw(self, surf):
+        color = GREEN if self.pressed else RED
+        pygame.draw.rect(surf, color, self.rect(), border_radius=5)
+        inner = (50,200,50) if self.pressed else (150,50,50)
+        pygame.draw.rect(surf, inner, (self.x+5, self.y+5, self.width-10, self.height-10), border_radius=3)
+
+class Door:
+    def __init__(self, x,y,w=50,h=70):
+        self.x=x; self.y=y; self.width=w; self.height=h
+        self.locked=True
+        self.required_keys=0; self.required_buttons=0; self.required_stars=0
+        self.collected_keys=0; self.pressed_buttons=0; self.collected_stars=0
+    def rect(self): return (self.x,self.y,self.width,self.height)
+    def set_requirements(self, keys=0, buttons=0, stars=0):
+        self.required_keys=keys; self.required_buttons=buttons; self.required_stars=stars
+    def requirements_met(self):
+        return (self.collected_keys>=self.required_keys and self.pressed_buttons>=self.required_buttons and self.collected_stars>=self.required_stars)
+    def draw(self, surf):
+        total=self.required_keys+self.required_buttons+self.required_stars
+        completed=self.collected_keys+self.pressed_buttons+self.collected_stars
+        completion=(completed/total) if total>0 else (0 if self.locked else 1)
+        color = GREEN if completion>=1 else PURPLE
+        pygame.draw.rect(surf, color, self.rect(), border_radius=5)
+        if completion<1:
+            pygame.draw.rect(surf,(50,50,50),(self.x, self.y+self.height+5, self.width, 10))
+            pygame.draw.rect(surf,YELLOW,(self.x, self.y+self.height+5, int(self.width*completion), 10))
+            pct=small_font.render(f"{int(completion*100)}%", True, WHITE)
+            screen.blit(pct,(self.x+self.width/2-pct.get_width()/2, self.y+self.height+15))
+        if self.locked:
+            pygame.draw.rect(surf, YELLOW, (self.x+15, self.y+25, 20, 25), border_radius=3)
+            pygame.draw.rect(surf, (50,50,50), (self.x+22, self.y+20, 6, 10))
+        else:
+            pygame.draw.rect(surf, (150,255,150), (self.x+10, self.y+25, 30,5), border_radius=2)
+            pygame.draw.rect(surf, (150,255,150), (self.x+10, self.y+35, 30,5), border_radius=2)
+
+class Key:
+    def __init__(self,x,y): self.x=x; self.y=y; self.width=25; self.height=10; self.collected=False; self.rot=0
+    def rect(self): return (self.x,self.y,self.width,self.height)
+    def update(self): self.rot=(self.rot+1)%360
+    def draw(self, surf):
+        if self.collected: return
+        s=pygame.Surface((self.width,self.height), pygame.SRCALPHA)
+        pygame.draw.rect(s, YELLOW, (0,0,15,5)); pygame.draw.circle(s, YELLOW, (18,3), 7); pygame.draw.rect(s,(50,50,50),(10,0,3,5))
+        r=pygame.transform.rotate(s, math.sin(self.rot/30)*5)
+        surf.blit(r, (self.x - r.get_width()/2 + self.width/2, self.y - r.get_height()/2 + self.height/2))
+
+class Star:
+    def __init__(self,x,y): self.x=x; self.y=y; self.width=30; self.height=30; self.rot=0; self.pulse=0.75; self.dir=1
+    def rect(self): return (self.x,self.y,self.width,self.height)
+    def update(self):
+        self.rot=(self.rot+2)%360; self.pulse+=0.1*self.dir
+        if self.pulse>=1.0: self.dir=-1
+        elif self.pulse<=0.5: self.dir=1
+    def draw(self, surf):
+        s=pygame.Surface((self.width,self.height), pygame.SRCALPHA)
+        pts=[]
+        for i in range(5):
+            a=math.pi/2+i*2*math.pi/5
+            pts.append((self.width/2+self.width/2*math.cos(a), self.height/2+self.height/2*math.sin(a)))
+            a+=math.pi/5
+            pts.append((self.width/2+self.width/4*math.cos(a)*self.pulse, self.height/2+self.height/4*math.sin(a)*self.pulse))
+        pygame.draw.polygon(s, YELLOW, pts)
+        for r in range(10,0,-2): pygame.draw.polygon(s,(255,255,0,50),[(p[0]+r/2,p[1]+r/2) for p in pts],width=r)
+        rr=pygame.transform.rotate(s, self.rot)
+        surf.blit(rr, (self.x-rr.get_width()/2+self.width/2, self.y-rr.get_height()/2+self.height/2))
+
+class Hazard:
+    def __init__(self,x,y,w=30,h=30,moving=False,path=None,speed=2):
+        self.x=x; self.y=y; self.width=w; self.height=h; self.moving=moving; self.path=path or []; self.speed=speed
+        self.idx=0; self.dir=1
+    def rect(self): return (self.x,self.y,self.width,self.height)
+    def update(self):
+        if self.moving and self.path:
+            tx,ty=self.path[self.idx]; dx,dy=tx-self.x, ty-self.y; d=max(1, math.hypot(dx,dy))
+            self.x+=(dx/d)*self.speed; self.y+=(dy/d)*self.speed
+            if abs(dx)<self.speed and abs(dy)<self.speed:
+                self.idx=(self.idx+self.dir)%len(self.path)
+                if self.idx in (0,len(self.path)-1): self.dir*=-1
+    def draw(self, surf):
+        pygame.draw.rect(surf, RED, self.rect())
+        pygame.draw.line(surf, YELLOW, (self.x+5,self.y+5), (self.x+self.width-5, self.y+self.height-5),3)
+        pygame.draw.line(surf, YELLOW, (self.x+5,self.y+self.height-5), (self.x+self.width-5, self.y+5),3)
+
+# Player -----------------------------------------------------
+class Player:
+    def __init__(self,x,y):
+        self.x=x; self.y=y; self.width=40; self.height=60
+        self.vx=0; self.vy=0; self.on_ground=False
+        self.recording=False; self.playing_back=False; self.rewinding=False
+        self.time_events=[]; self.current_frame=0; self.record_start=0; self.ghosts=[]; self.record_cd=0
+        self.facing_right=True
+        self.energy=100; self.energy_max=100
+        self.dash_cd=0; self.dashing=False; self.dash_frames=0; self.dash_dir=0
+        self.stars_collected=0; self.crystals=0
+
+    def rect(self): return (self.x,self.y,self.width,self.height)
+
+    # --- Movement & collisions ---
+    def move_and_collide(self, platforms):
+        # Separate axis resolution avoids diagonal jitter / getting pushed to side
+        # X axis
+        self.x += self.vx
+        for p in platforms:
+            if rects_overlap(self.rect(), p.rect()):
+                if self.vx > 0:  # moving right
+                    self.x = p.x - self.width
+                elif self.vx < 0:  # moving left
+                    self.x = p.x + p.width
+        # Y axis
+        self.y += self.vy
+        self.on_ground=False
+        for p in platforms:
+            if rects_overlap(self.rect(), p.rect()):
+                if self.vy > 0:  # falling
+                    self.y = p.y - self.height
+                    self.vy = 0
+                    self.on_ground=True
+                elif self.vy < 0:  # jumping up
+                    self.y = p.y + p.height
+                    self.vy = 0
+
+    def update(self, platforms, buttons, doors, keys, hazards, stars, level):
+        # Dash & gravity
+        if self.dash_cd>0: self.dash_cd-=1
+        if self.dashing:
+            self.dash_frames -= 1
+            self.vx = self.dash_dir * PLAYER_SPEED * 3
+            self.vy = 0
+            if self.dash_frames <= 0:
+                self.dashing=False
+        else:
+            self.vy += GRAVITY
+
+        # Integrate & collide
+        self.move_and_collide(platforms)
+
+        # Buttons
+        for b in buttons:
+            if rects_overlap(self.rect(), b.rect()): b.pressed=True
+        # Keys
+        for k in keys:
+            if (not k.collected) and rects_overlap(self.rect(), k.rect()): k.collected=True
+        # Stars
+        for s in stars[:]:
+            if rects_overlap(self.rect(), s.rect()):
+                stars.remove(s); self.stars_collected += 1
+        # Doors
+        for d in doors:
+            if rects_overlap(self.rect(), d.rect()):
+                if d.locked: return "need_key"
+                if d.requirements_met(): return "level_complete"
+        # Hazards
+        for h in hazards:
+            if rects_overlap(self.rect(), h.rect()): return "player_died"
+
+        # Bounds
+        self.x = max(0, min(self.x, SCREEN_WIDTH - self.width))
+        self.y = max(0, min(self.y, SCREEN_HEIGHT - self.height))
+        if self.y >= SCREEN_HEIGHT - self.height: self.on_ground=True
+
+        # Facing for eyes
+        if self.vx>0: self.facing_right=True
+        elif self.vx<0: self.facing_right=False
+
+        # Energy regen
+        if not (self.recording or self.playing_back or self.rewinding):
+            self.energy = min(self.energy_max, self.energy + 0.3)
+
+        return None
+
+    def jump(self):
+        j = JUMP_STRENGTH * (1 + 0.05 * self.crystals)
+        if self.dashing: j *= 1.3
+        if self.on_ground and not self.dashing:
+            self.vy = -j; return True
+        return False
+
+    def dash(self, direction):
+        if self.dash_cd<=0 and not self.dashing and self.energy>=15:
+            self.dashing=True; self.dash_frames=10; self.dash_dir=direction
+            self.dash_cd=30; self.energy-=15; return True
+        return False
+
+    # --- Time mechanics ---
+    def record_event(self):
+        if self.recording:
+            self.time_events.append(TimeEvent(self.current_frame - self.record_start, (self.x,self.y), (self.vx,self.vy), "move"))
+            if len(self.time_events) >= MAX_RECORD_TIME*FPS: self.stop_recording()
+    def start_recording(self):
+        if self.record_cd<=0 and self.energy>=5:
+            self.recording=True; self.playing_back=False; self.rewinding=False
+            self.time_events=[]; self.record_start=self.current_frame; self.energy-=5; return True
+        return False
+    def stop_recording(self):
+        if self.recording:
+            self.recording=False; self.record_cd=FPS
+            if self.time_events: self.ghosts.append(self.time_events.copy()); return True
+        return False
+    def start_playback(self):
+        if self.ghosts and not (self.playing_back or self.recording) and self.energy>=10:
+            self.playing_back=True; self.play_idx=0; self.energy-=10; return True
+        return False
+    def rewind_time(self):
+        if not (self.recording or self.playing_back) and self.time_events and self.energy>=20:
+            self.rewinding=True; self.rewind_idx=len(self.time_events)-1; self.energy-=20; return True
+        return False
+    def update_time_fx(self, ps:ParticleSystem):
+        self.current_frame+=1
+        if self.recording:
+            self.record_event()
+            if random.random()<0.3: ps.add(self.x+self.width/2, self.y+self.height/2, (100,200,255,150), count=2, speed=1, size=2, life=20)
+        if self.record_cd>0: self.record_cd-=1
+        if self.playing_back and self.ghosts:
+            g=self.ghosts[-1]
+            if self.play_idx < len(g):
+                ev=g[self.play_idx]; self.x,self.y=ev.position; self.vx,self.vy=ev.velocity; self.play_idx+=1
+                if random.random()<0.5: ps.add(self.x+self.width/2, self.y+self.height/2, (100,255,100,150), count=2, speed=1, size=2, life=20)
+            else: self.playing_back=False
+        if self.rewinding and self.time_events:
+            if self.rewind_idx>=0:
+                ev=self.time_events[self.rewind_idx]; self.x,self.y=ev.position; self.vx,self.vy=ev.velocity; self.rewind_idx-=1
+                ps.add(self.x+self.width/2, self.y+self.height/2, (255,100,255,150), count=5, speed=2, size=3, life=15)
+            else: self.rewinding=False
+
+    # --- Render ---
+    def draw(self, surf):
+        # ghost hint (last recorded frame at current index)
+        for i,g in enumerate(self.ghosts):
+            idx=self.current_frame-self.record_start
+            if 0<=idx<len(g):
+                ev=g[idx]
+                alpha=max(50, 150 - i*30)
+                gs=pygame.Surface((self.width+10,self.height+10), pygame.SRCALPHA)
+                pygame.draw.rect(gs, (*BLUE,alpha), (5,5,self.width,self.height), border_radius=8)
+                surf.blit(gs, (ev.position[0]-5, ev.position[1]-5))
+        ps=pygame.Surface((self.width+10,self.height+10), pygame.SRCALPHA)
+        if self.dashing:
+            for r in range(15,0,-3): pygame.draw.rect(ps, (*LIGHT_BLUE,100),(5-r//2,5-r//2,self.width+r,self.height+r), r, border_radius=10+r//2)
+        pygame.draw.rect(ps, BLUE, (5,5,self.width,self.height), border_radius=8)
+        if self.recording: pygame.draw.rect(ps,(255,100,100,200),(5,5,self.width,self.height),3, border_radius=8)
+        elif self.playing_back: pygame.draw.rect(ps,(100,255,100,200),(5,5,self.width,self.height),3, border_radius=8)
+        elif self.rewinding: pygame.draw.rect(ps,(255,100,255,200),(5,5,self.width,self.height),3, border_radius=8)
+        ew=int((self.width-10)*(self.energy/self.energy_max)); pygame.draw.rect(ps,(200,200,100,200),(10,self.height,ew,5))
+        eye_y=20
+        if self.facing_right:
+            pygame.draw.circle(ps, WHITE, (self.width-10, eye_y), 6); pygame.draw.circle(ps, BLACK, (self.width-10, eye_y), 3)
+        else:
+            pygame.draw.circle(ps, WHITE, (15, eye_y), 6); pygame.draw.circle(ps, BLACK, (15, eye_y), 3)
+        surf.blit(ps,(self.x-5,self.y-5))
+
+# Game Controller -------------------------------------------
+class Game:
+    def __init__(self):
+        self.clock=pygame.time.Clock(); self.running=True
+        self.state="menu"; self.level=1; self.max_level=20
+        self.particles=ParticleSystem()
+        self.player=None; self.platforms=[]; self.buttons=[]; self.doors=[]; self.keys=[]; self.hazards=[]; self.stars=[]
+        self.score=0; self.deaths=0; self.time_elapsed=0
+        self.current_question=None
+
+    def reset_level(self):
+        self.platforms=[]; self.buttons=[]; self.doors=[]; self.keys=[]; self.hazards=[]; self.stars=[]
+        self.particles=ParticleSystem()
+
+    def setup_level(self, lvl):
+        self.reset_level()
+        # Ground
+        self.platforms.append(Platform(0, SCREEN_HEIGHT-50, SCREEN_WIDTH, 50))
+        # Player
+        self.player=Player(100, SCREEN_HEIGHT-150)
+        self.player.stars_collected=0; self.player.energy=self.player.energy_max
+        if lvl==1:
+            self.platforms.append(Platform(300, SCREEN_HEIGHT-150, 200, 20))
+            self.platforms.append(Platform(600, SCREEN_HEIGHT-250, 200, 20))
+            self.stars.append(Star(650, SCREEN_HEIGHT-280))
+            d=Door(1000, SCREEN_HEIGHT-120); d.set_requirements(stars=1); self.doors.append(d)
+        elif lvl==2:
+            self.platforms += [Platform(300, SCREEN_HEIGHT-150,200,20), Platform(600, SCREEN_HEIGHT-250,200,20), Platform(900, SCREEN_HEIGHT-350,200,20)]
+            self.buttons.append(Button(950, SCREEN_HEIGHT-370))
+            d=Door(1100, SCREEN_HEIGHT-120); d.set_requirements(buttons=1); self.doors.append(d)
+        elif lvl==3:
+            self.platforms += [Platform(300, SCREEN_HEIGHT-150,200,20), Platform(600, SCREEN_HEIGHT-250,200,20)]
+            self.hazards.append(Hazard(650, SCREEN_HEIGHT-280, moving=True, path=[(650, SCREEN_HEIGHT-280),(750, SCREEN_HEIGHT-280)], speed=3))
+            self.stars.append(Star(700, SCREEN_HEIGHT-280))
+            d=Door(1000, SCREEN_HEIGHT-120); d.set_requirements(stars=1); self.doors.append(d)
+        elif lvl==4:
+            self.platforms += [Platform(300, SCREEN_HEIGHT-150,150,20), Platform(500, SCREEN_HEIGHT-250,150,20), Platform(700, SCREEN_HEIGHT-350,150,20), Platform(900, SCREEN_HEIGHT-450,150,20)]
+            self.keys.append(Key(950, SCREEN_HEIGHT-480))
+            self.buttons.append(Button(350, SCREEN_HEIGHT-170))
+            self.stars.append(Star(750, SCREEN_HEIGHT-380))
+            d=Door(1100, SCREEN_HEIGHT-120); d.set_requirements(keys=1, buttons=1, stars=1); self.doors.append(d)
+        elif lvl==5:
+            self.platforms += [Platform(250, SCREEN_HEIGHT-150,150,20), Platform(450, SCREEN_HEIGHT-250,150,20), Platform(650, SCREEN_HEIGHT-350,150,20), Platform(850, SCREEN_HEIGHT-450,150,20)]
+            self.hazards += [Hazard(500, SCREEN_HEIGHT-280, moving=True, path=[(500, SCREEN_HEIGHT-280),(600, SCREEN_HEIGHT-280)], speed=4), Hazard(700, SCREEN_HEIGHT-380, moving=True, path=[(700, SCREEN_HEIGHT-380),(800, SCREEN_HEIGHT-380)], speed=3)]
+            self.keys.append(Key(950, SCREEN_HEIGHT-480))
+            self.buttons.append(Button(350, SCREEN_HEIGHT-170))
+            self.stars += [Star(550, SCREEN_HEIGHT-280), Star(750, SCREEN_HEIGHT-380)]
+            d=Door(1100, SCREEN_HEIGHT-120); d.set_requirements(keys=1, buttons=1, stars=2); self.doors.append(d)
+        else:
+            # Generic ramp
+            count=min(10, 5 + lvl//2)
+            for i in range(count):
+                x=200+i*100; y=SCREEN_HEIGHT-150-(i%3)*100; w=100+(lvl%3)*20
+                self.platforms.append(Platform(x,y,w,20))
+            hz=min(5, lvl//3)
+            for i in range(hz):
+                x=300+i*150; y=SCREEN_HEIGHT-200-(i%2)*150
+                mv=(i%2==0); path=[(x,y),(x+100,y)] if mv else None
+                self.hazards.append(Hazard(x,y,moving=mv,path=path,speed=2+(lvl//5)))
+            st=min(5, 1 + lvl//4)
+            for i in range(st): self.stars.append(Star(400+i*120, SCREEN_HEIGHT-250-(i%3)*80))
+            bt=min(3, lvl//5)
+            for i in range(bt): self.buttons.append(Button(500+i*200, SCREEN_HEIGHT-170))
+            ky=min(2, lvl//6)
+            for i in range(ky): self.keys.append(Key(600+i*150, SCREEN_HEIGHT-280))
+            d=Door(1100, SCREEN_HEIGHT-120); d.set_requirements(keys=ky, buttons=bt, stars=st); self.doors.append(d)
+
+    # --- Input handling (fixes sticky-right) ---
+    def apply_continuous_input(self):
+        keys=pygame.key.get_pressed()
+        direction = (1 if keys[K_RIGHT] else 0) - (1 if keys[K_LEFT] else 0)  # both held -> 0
+        if self.player:
+            if not self.player.dashing:  # dash overrides manual speed
+                self.player.vx = direction * PLAYER_SPEED
+
+    def handle_events(self):
+        for e in pygame.event.get():
+            if e.type==QUIT: self.running=False
+            elif e.type==KEYDOWN:
+                if self.state=="menu":
+                    if e.key==K_SPACE: self.state="playing"; self.setup_level(self.level)
+                elif self.state=="playing":
+                    if e.key==K_SPACE: self.player.jump()
+                    if e.key==K_LSHIFT:
+                        if self.player.vx>0: self.player.dash(1)
+                        elif self.player.vx<0: self.player.dash(-1)
+                    if e.key==K_r: self.player.start_recording()
+                    if e.key==K_t: self.player.stop_recording()
+                    if e.key==K_y: self.player.start_playback()
+                    if e.key==K_u: self.player.rewind_time()
+                    if e.key==K_ESCAPE: self.state="menu"; self.level=1
+                elif self.state=="question":
+                    if e.key in (K_1,K_2,K_3,K_4):
+                        idx=e.key-K_1
+                        if idx==self.current_question["answer"]:
+                            self.score+=100; self.state="level_complete"
+                        else:
+                            self.state="playing"; self.setup_level(self.level)
+                elif self.state in ("level_complete","game_complete","game_over"):
+                    if e.key==K_RETURN:
+                        if self.state=="level_complete":
+                            self.level+=1
+                            if self.level>self.max_level: self.state="game_complete"
+                            else: self.state="playing"; self.setup_level(self.level)
+                        elif self.state=="game_over":
+                            self.state="playing"; self.setup_level(self.level)
+                        else:
+                            self.state="menu"; self.level=1; self.score=0; self.deaths=0; self.time_elapsed=0
+
+        if self.state=="playing":
+            self.apply_continuous_input()
+
+    def update(self):
+        if self.state=="playing" and self.player:
+            result=self.player.update(self.platforms,self.buttons,self.doors,self.keys,self.hazards,self.stars,self.level)
+            self.player.update_time_fx(self.particles)
+            for h in self.hazards: h.update()
+            for k in self.keys: k.update()
+            for s in self.stars: s.update()
+            self.particles.update()
+            # Door requirement snapshots
+            for d in self.doors:
+                d.collected_keys = sum(1 for k in self.keys if k.collected)
+                d.pressed_buttons = sum(1 for b in self.buttons if b.pressed)
+                d.collected_stars = self.player.stars_collected
+                if d.requirements_met(): d.locked=False
+            if result=="player_died":
+                self.deaths+=1; self.state="game_over"
+            elif result=="level_complete":
+                self.state="question"; self.current_question=random.choice(KNOWLEDGE_QUESTIONS)
+            self.time_elapsed += 1/FPS
+
+    def draw(self):
+        screen.fill(DARK_BLUE)
+        if self.state=="menu": self.draw_menu()
+        elif self.state=="playing": self.draw_game()
+        elif self.state=="question": self.draw_question()
+        elif self.state=="level_complete": self.draw_level_complete()
+        elif self.state=="game_complete": self.draw_game_complete()
+        elif self.state=="game_over": self.draw_game_over()
+        pygame.display.flip()
+
+    def draw_menu(self):
+        t=title_font.render("ChronoShift", True, LIGHT_BLUE); screen.blit(t,(SCREEN_WIDTH//2-t.get_width()//2,150))
+        s=header_font.render("Time Manipulation Puzzle Platformer", True, WHITE); screen.blit(s,(SCREEN_WIDTH//2-s.get_width()//2,230))
+        lines=["Use ARROWS to move","SPACE to jump","LEFT SHIFT to dash","R start rec, T stop, Y playback, U rewind","","Press SPACE to start"]
+        for i,l in enumerate(lines):
+            tx=normal_font.render(l, True, WHITE); screen.blit(tx,(SCREEN_WIDTH//2-tx.get_width()//2, 350+i*40))
+
+    def draw_game(self):
+        pygame.draw.rect(screen,(25,25,40),(0,0,SCREEN_WIDTH,SCREEN_HEIGHT-50))
+        for p in self.platforms: p.draw(screen)
+        for b in self.buttons: b.draw(screen)
+        for d in self.doors: d.draw(screen)
+        for k in self.keys: k.draw(screen)
+        for s in self.stars: s.draw(screen)
+        for h in self.hazards: h.draw(screen)
+        self.particles.draw(screen)
+        self.player.draw(screen)
+        self.draw_hud()
+
+    def draw_hud(self):
+        pygame.draw.rect(screen,(50,50,50),(20,20,200,20))
+        ew=int(200*(self.player.energy/self.player.energy_max))
+        pygame.draw.rect(screen,(100,200,255),(20,20,ew,20))
+        et=small_font.render(f"Time Energy: {int(self.player.energy)}/{self.player.energy_max}", True, WHITE); screen.blit(et,(25,22))
+        lvl=normal_font.render(f"Level: {self.level}/{self.max_level}", True, WHITE); screen.blit(lvl,(SCREEN_WIDTH-lvl.get_width()-20,20))
+        scr=normal_font.render(f"Score: {self.score}", True, WHITE); screen.blit(scr,(SCREEN_WIDTH-scr.get_width()-20,60))
+        st=normal_font.render(f"Stars: {self.player.stars_collected}", True, YELLOW); screen.blit(st,(SCREEN_WIDTH-st.get_width()-20,100))
+        ab=[
+            f"Recording: {'ON' if self.player.recording else 'READY' if self.player.record_cd<=0 else 'COOLDOWN'}",
+            f"Playback: {'ACTIVE' if self.player.playing_back else 'READY' if self.player.ghosts else 'NONE'}",
+            f"Rewind: {'ACTIVE' if self.player.rewinding else 'READY' if self.player.time_events else 'NONE'}",
+            f"Dash: {'ACTIVE' if self.player.dashing else 'READY' if self.player.dash_cd<=0 else 'COOLDOWN'}",
+        ]
+        for i,a in enumerate(ab): tx=small_font.render(a, True, WHITE); screen.blit(tx,(20,60+i*25))
+
+    def draw_question(self):
+        ov=pygame.Surface((SCREEN_WIDTH,SCREEN_HEIGHT), pygame.SRCALPHA); ov.fill((0,0,0,200)); screen.blit(ov,(0,0))
+        qt=header_font.render("Knowledge Challenge!", True, YELLOW); screen.blit(qt,(SCREEN_WIDTH//2-qt.get_width()//2,100))
+        if self.current_question:
+            q=normal_font.render(self.current_question['question'], True, WHITE); screen.blit(q,(SCREEN_WIDTH//2-q.get_width()//2,200))
+            for i,opt in enumerate(self.current_question['options']):
+                o=normal_font.render(f"{i+1}. {opt}", True, LIGHT_BLUE); screen.blit(o,(SCREEN_WIDTH//2-o.get_width()//2,270+i*60))
+        tip=normal_font.render("Press 1-4 to answer", True, WHITE); screen.blit(tip,(SCREEN_WIDTH//2-tip.get_width()//2,500))
+
+    def draw_level_complete(self):
+        ov=pygame.Surface((SCREEN_WIDTH,SCREEN_HEIGHT), pygame.SRCALPHA); ov.fill((0,0,0,200)); screen.blit(ov,(0,0))
+        t=header_font.render("Level Complete!", True, GREEN); screen.blit(t,(SCREEN_WIDTH//2-t.get_width()//2,150))
+        stats=[f"Score: {self.score}", f"Deaths: {self.deaths}", f"Time: {self.time_elapsed:.1f} s", f"Stars Collected: {self.player.stars_collected}"]
+        for i,s in enumerate(stats): tx=normal_font.render(s, True, WHITE); screen.blit(tx,(SCREEN_WIDTH//2-tx.get_width()//2, 250+i*50))
+        tip=normal_font.render("Press ENTER to continue", True, YELLOW); screen.blit(tip,(SCREEN_WIDTH//2-tip.get_width()//2,500))
+
+    def draw_game_complete(self):
+        ov=pygame.Surface((SCREEN_WIDTH,SCREEN_HEIGHT), pygame.SRCALPHA); ov.fill((0,0,0,200)); screen.blit(ov,(0,0))
+        t=title_font.render("Game Complete!", True, GOLD); screen.blit(t,(SCREEN_WIDTH//2-t.get_width()//2,150))
+        stats=[f"Final Score: {self.score}", f"Total Deaths: {self.deaths}", f"Total Time: {self.time_elapsed:.1f} s", f"Total Stars: {self.player.stars_collected}"]
+        for i,s in enumerate(stats): tx=header_font.render(s, True, WHITE); screen.blit(tx,(SCREEN_WIDTH//2-tx.get_width()//2, 250+i*70))
+        tip=normal_font.render("Press ENTER to return to menu", True, YELLOW); screen.blit(tip,(SCREEN_WIDTH//2-tip.get_width()//2,500))
+
+    def draw_game_over(self):
+        ov=pygame.Surface((SCREEN_WIDTH,SCREEN_HEIGHT), pygame.SRCALPHA); ov.fill((0,0,0,200)); screen.blit(ov,(0,0))
+        t=title_font.render("Game Over", True, RED); screen.blit(t,(SCREEN_WIDTH//2-t.get_width()//2,150))
+        stats=[f"Level: {self.level}", f"Score: {self.score}", f"Deaths: {self.deaths}"]
+        for i,s in enumerate(stats): tx=header_font.render(s, True, WHITE); screen.blit(tx,(SCREEN_WIDTH//2-tx.get_width()//2, 250+i*70))
+        tip=normal_font.render("Press ENTER to try again", True, YELLOW); screen.blit(tip,(SCREEN_WIDTH//2-tip.get_width()//2,500))
+
+    def run(self):
+        while self.running:
+            self.clock.tick(FPS)
+            self.handle_events(); self.update(); self.draw()
+        pygame.quit()
+
+if __name__=="__main__":
+    Game().run()
